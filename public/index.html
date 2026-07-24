@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Access + Refresh Token Demo</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      max-width: 880px; margin: 0 auto; padding: 24px; line-height: 1.5;
+    }
+    h1 { margin-bottom: 4px; }
+    .sub { color: #888; margin-top: 0; }
+    section { border: 1px solid #8884; border-radius: 10px; padding: 16px; margin: 16px 0; }
+    section.danger-zone { border-color: #dc262688; }
+    h2 { margin: 0 0 12px; font-size: 1.05rem; }
+    input, button {
+      font: inherit; padding: 8px 10px; border-radius: 8px;
+      border: 1px solid #8886; margin: 2px 4px 2px 0;
+    }
+    button { cursor: pointer; background: #2563eb; color: #fff; border: none; }
+    button.secondary { background: #6b7280; }
+    button.danger { background: #dc2626; }
+    button.attack { background: #7c3aed; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .token-box { background: #8881; border-radius: 8px; padding: 10px; margin: 6px 0; }
+    .token-box .label { font-weight: 600; font-size: .85rem; }
+    .token-box code { display: block; word-break: break-all; font-size: .76rem; margin-top: 4px; color: #0a7; }
+    .countdown { font-weight: 700; }
+    .expired { color: #dc2626; }
+    #log {
+      background: #111; color: #d1fae5; padding: 12px; border-radius: 8px;
+      font-family: ui-monospace, Menlo, monospace; font-size: .8rem;
+      height: 300px; overflow-y: auto; white-space: pre-wrap;
+    }
+    .log-req { color: #93c5fd; }
+    .log-ok { color: #6ee7b7; }
+    .log-err { color: #fca5a5; }
+    .log-sys { color: #fcd34d; }
+    .log-attack { color: #c4b5fd; }
+    .pill { font-size:.75rem; padding:2px 8px; border-radius:99px; background:#8882; }
+    .hint { color:#888; font-size:.88rem; margin-top:0; }
+  </style>
+</head>
+<body>
+  <h1>Access + Refresh Token Demo</h1>
+  <p class="sub">Silent auto-refresh (like a real app) + refresh-token theft detection.</p>
+
+  <!-- 1. Account -->
+  <section>
+    <h2>1 · Account</h2>
+    <input id="username" placeholder="username" value="alice" />
+    <input id="password" type="password" placeholder="password" value="password123" />
+    <button onclick="register()">Register</button>
+    <button onclick="login()">Login</button>
+    <button class="danger" onclick="logout()">Logout</button>
+  </section>
+
+  <!-- 2. Tokens -->
+  <section>
+    <h2>2 · Your tokens <span class="pill" id="sessions">stored RTs: ?</span></h2>
+    <div class="token-box">
+      <span class="label">ACCESS token</span> — expires in <span class="countdown" id="ttl">—</span>
+      <code id="accessToken">(none — log in first)</code>
+    </div>
+    <div class="token-box">
+      <span class="label">REFRESH token</span> (normally hidden in an httpOnly cookie; shown here to learn)
+      <code id="refreshToken">(none)</code>
+    </div>
+  </section>
+
+  <!-- 3. Real-world silent refresh -->
+  <section>
+    <h2>3 · The app running normally (silent refresh)</h2>
+    <p class="hint">
+      Click <b>Start app activity</b>. The app pings the protected API every 4s. The access token
+      dies every 15s — but you'll see it get <b>silently refreshed</b> and the request retried, with
+      no login and no interruption. That's exactly how real apps keep you signed in.
+    </p>
+    <button id="autoBtn" onclick="toggleAuto()">▶ Start app activity</button>
+    <button class="secondary" onclick="getProfile()">Call API once (manual)</button>
+    <button class="secondary" onclick="refresh()">Refresh manually</button>
+  </section>
+
+  <!-- 4. Attacker simulation -->
+  <section class="danger-zone">
+    <h2>4 · 🥷 Attacker simulation — refresh-token theft</h2>
+    <p class="hint">
+      Suppose an attacker steals a copy of your refresh token. Because each refresh token is
+      <b>single-use</b>, the moment either you or the attacker uses an <i>already-rotated</i> token,
+      the server detects the reuse and <b>revokes the whole session family</b> — logging out both of you.
+      <br /><b>Try:</b> Login → Steal → do a refresh (or let auto activity rotate it) → Attacker replays.
+    </p>
+    <button class="attack" onclick="stealToken()">🥷 Steal current refresh token</button>
+    <button class="attack" onclick="attackerReplays()">Attacker replays stolen token</button>
+    <div class="token-box">
+      <span class="label">Attacker's stolen copy</span>
+      <code id="stolenToken">(nothing stolen yet)</code>
+    </div>
+  </section>
+
+  <!-- 5. Log -->
+  <section>
+    <h2>5 · Request log</h2>
+    <div id="log"></div>
+  </section>
+
+<script>
+  let accessToken = null;
+  let stolenToken = null;   // the attacker's captured copy
+  let ttlTimer = null;
+  let autoTimer = null;
+  let refreshing = null;    // de-dupes concurrent silent refreshes
+
+  const $ = (id) => document.getElementById(id);
+
+  function log(msg, cls = '') {
+    const el = $('log');
+    const line = document.createElement('div');
+    if (cls) line.className = cls;
+    line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+    el.appendChild(line);
+    el.scrollTop = el.scrollHeight;
+  }
+
+  // Decode a JWT payload client-side, only to read `exp` for the countdown.
+  function decodeExp(token) {
+    try { return JSON.parse(atob(token.split('.')[1])).exp * 1000; }
+    catch { return null; }
+  }
+
+  function setAccessToken(token) {
+    accessToken = token;
+    $('accessToken').textContent = token || '(none)';
+    if (ttlTimer) clearInterval(ttlTimer);
+    if (!token) { $('ttl').textContent = '—'; return; }
+    const expMs = decodeExp(token);
+    ttlTimer = setInterval(() => {
+      const secs = Math.round((expMs - Date.now()) / 1000);
+      const ttlEl = $('ttl');
+      if (secs > 0) { ttlEl.textContent = secs + 's'; ttlEl.classList.remove('expired'); }
+      else { ttlEl.textContent = 'EXPIRED'; ttlEl.classList.add('expired'); clearInterval(ttlTimer); }
+    }, 250);
+  }
+
+  function setRefreshToken(token) {
+    $('refreshToken').textContent = token || '(none)';
+  }
+
+  // Low-level fetch + logging. Does NOT handle auth retries.
+  async function raw(path, options = {}, { quiet = false } = {}) {
+    if (!quiet) log(`→ ${options.method || 'GET'} ${path}`, 'log-req');
+    const res = await fetch(path, {
+      ...options,
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    });
+    let body; try { body = await res.json(); } catch { body = {}; }
+    if (!quiet) log(`← ${res.status} ${JSON.stringify(body)}`, res.ok ? 'log-ok' : 'log-err');
+    refreshSessionCount();
+    return { res, body };
+  }
+
+  // ---- SILENT REFRESH -------------------------------------------------------
+  // The single-flight refresh: if several requests fail at once, only one
+  // /auth/refresh actually fires; the others await the same promise.
+  function silentRefresh() {
+    if (!refreshing) {
+      log('  ⟳ access token expired → silently refreshing in the background…', 'log-sys');
+      refreshing = raw('/auth/refresh', { method: 'POST' }, { quiet: true })
+        .then(({ res, body }) => {
+          if (res.ok) {
+            setAccessToken(body.accessToken);
+            setRefreshToken(body.refreshToken);
+            log('  ⟳ silent refresh OK → new access token issued', 'log-sys');
+            return true;
+          }
+          log(`  ⟳ silent refresh FAILED (${body.code || res.status}) → must log in again`, 'log-err');
+          forceLoggedOut();
+          return false;
+        })
+        .finally(() => { refreshing = null; });
+    }
+    return refreshing;
+  }
+
+  // An authenticated request that transparently refreshes + retries ONCE on a
+  // 401-expired. This wrapper is the whole "user never notices" trick.
+  async function authedFetch(path, options = {}) {
+    let { res, body } = await raw(path, {
+      ...options,
+      headers: { ...(options.headers || {}), Authorization: 'Bearer ' + (accessToken || '') },
+    });
+    if (res.status === 401 && body.code === 'TOKEN_EXPIRED') {
+      const ok = await silentRefresh();
+      if (ok) {
+        log('  ↻ retrying the original request with the new access token', 'log-sys');
+        ({ res, body } = await raw(path, {
+          ...options,
+          headers: { ...(options.headers || {}), Authorization: 'Bearer ' + accessToken },
+        }));
+      }
+    }
+    return { res, body };
+  }
+
+  function creds() {
+    return JSON.stringify({ username: $('username').value, password: $('password').value });
+  }
+
+  async function register() { await raw('/auth/register', { method: 'POST', body: creds() }); }
+
+  async function login() {
+    const { res, body } = await raw('/auth/login', { method: 'POST', body: creds() });
+    if (res.ok) { setAccessToken(body.accessToken); setRefreshToken(body.refreshToken); }
+  }
+
+  async function getProfile() { await authedFetch('/api/profile'); }
+
+  async function refresh() {
+    const { res, body } = await raw('/auth/refresh', { method: 'POST' });
+    if (res.ok) {
+      setAccessToken(body.accessToken);
+      setRefreshToken(body.refreshToken);
+      log('  ↳ new access token + rotated refresh token', 'log-ok');
+    } else { forceLoggedOut(); }
+  }
+
+  async function logout() {
+    stopAuto();
+    await raw('/auth/logout', { method: 'POST' });
+    setAccessToken(null); setRefreshToken(null);
+  }
+
+  function forceLoggedOut() {
+    stopAuto();
+    setAccessToken(null);
+    setRefreshToken('(session revoked — please log in again)');
+  }
+
+  // ---- auto activity --------------------------------------------------------
+  function toggleAuto() { autoTimer ? stopAuto() : startAuto(); }
+  function startAuto() {
+    if (!accessToken) { log('  ! log in first', 'log-err'); return; }
+    $('autoBtn').textContent = '⏸ Stop app activity';
+    log('  ▶ app activity started — pinging /api/profile every 4s', 'log-sys');
+    getProfile();
+    autoTimer = setInterval(getProfile, 4000);
+  }
+  function stopAuto() {
+    if (autoTimer) { clearInterval(autoTimer); autoTimer = null; log('  ⏸ app activity stopped', 'log-sys'); }
+    $('autoBtn').textContent = '▶ Start app activity';
+  }
+
+  // ---- attacker simulation --------------------------------------------------
+  function stealToken() {
+    const current = $('refreshToken').textContent;
+    if (!current || current.startsWith('(')) { log('  🥷 nothing to steal — log in first', 'log-attack'); return; }
+    stolenToken = current;
+    $('stolenToken').textContent = stolenToken;
+    log('  🥷 attacker captured a copy of the current refresh token', 'log-attack');
+    log('  🥷 now let the token rotate (do a refresh / app activity), then replay it', 'log-attack');
+  }
+
+  async function attackerReplays() {
+    if (!stolenToken) { log('  🥷 steal a token first', 'log-attack'); return; }
+    log('  🥷 attacker POST /auth/refresh with the stolen token (no victim cookies)…', 'log-attack');
+    const { res, body } = await raw('/auth/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ stolenToken }),
+    });
+    if (res.ok) {
+      log('  🥷 ⚠ attacker got a fresh token — the stolen token had NOT been used yet.', 'log-attack');
+      log('  🥷 …but now YOUR copy is the used one. Your next refresh will trip the alarm.', 'log-attack');
+    } else if (body.code === 'RT_REUSE_DETECTED') {
+      log('  🛡 SERVER: reuse detected! Whole family revoked. Attacker AND victim logged out.', 'log-sys');
+      forceLoggedOut();
+    } else if (body.code === 'RT_REVOKED') {
+      log('  🛡 SERVER: token already revoked — attack rejected.', 'log-sys');
+    }
+  }
+
+  async function refreshSessionCount() {
+    try {
+      const res = await fetch('/debug/sessions');
+      const { storedRefreshTokens, activeUnused } = await res.json();
+      $('sessions').textContent = `stored RTs: ${storedRefreshTokens} (unused: ${activeUnused})`;
+    } catch {}
+  }
+
+  refreshSessionCount();
+</script>
+</body>
+</html>
